@@ -2,7 +2,7 @@
 // @name               IG Helper (Mobile Reconstruct)
 // @name:zh-CN         IG小助手 (重构)
 // @namespace          https://github.com/PhantomZheng/ig-helper
-// @version            1.0.2-mobile-reconstruct
+// @version            1.0.3-mobile-reconstruct
 // @description        (修复版) 针对 Instagram 移动端网页进行重构适配，支持多图/视频下载。
 // @description:en     Enhanced Instagram mobile web support with multi-image/video download. Fork of IG Helper.
 // @author             SN-Koarashi
@@ -225,6 +225,225 @@
         return shortcode;
     }
 
+    /* --- 4.1 DOM 优先提取（不发起网络请求） --- */
+    function parseSrcsetWidth(srcset) {
+        let best = { url: null, width: 0 };
+        if (!srcset) return best;
+
+        let re = /(\S+)\s+(\d+)w/g;
+        let m;
+        while ((m = re.exec(srcset))) {
+            let w = parseInt(m[2], 10);
+            if (w > best.width) best = { url: m[1], width: w };
+        }
+        if (!best.url) {
+            let parts = srcset.split(',').map(s => s.trim()).filter(Boolean);
+            if (parts.length > 0) {
+                best = { url: parts[parts.length - 1].split(/\s+/)[0], width: 0 };
+            }
+        }
+        return best;
+    }
+
+    function getLargestImageUrl($img) {
+        let best = parseSrcsetWidth($img.attr('srcset'));
+        let src = $img.attr('src');
+        if (!best.url) best.url = src;
+        if (!best.url) best.url = $img.attr('data-src') || $img.prop('currentSrc') || null;
+        if (!best.url || !/^https?:/i.test(best.url) || best.url.includes('data:image')) return null;
+        return best.url;
+    }
+
+    function mediaKey(url) {
+        try {
+            return new URL(url, location.href).pathname;
+        } catch (e) {
+            return url.split('?')[0];
+        }
+    }
+
+    function extractMediaFromDOM($post) {
+        let $scope = ($post && $post.length) ? $post : $('body');
+        let items = [];
+        let seen = new Set();
+
+        $scope.find('img, video').each(function () {
+            let $el = $(this);
+
+            // 跳过脚本自身 UI、帖子头部（头像等）
+            if ($el.closest('.ig-helper-wrapper, #ig-helper-overlay, #ig-batch-overlay').length) return;
+            if ($el.closest('header').length) return;
+
+            if ($el.is('video')) {
+                let src = $el.attr('src');
+                if (!src || src.startsWith('blob:')) {
+                    let $source = $el.find('source').first();
+                    src = $source.attr('src') || null;
+                }
+                if (!src || src.startsWith('blob:') || src.includes('data:')) return;
+                let key = mediaKey(src);
+                if (seen.has(key)) return;
+                seen.add(key);
+                items.push({
+                    isVideo: true,
+                    url: src,
+                    preview: $el.attr('poster') || src,
+                    id: key
+                });
+                return;
+            }
+
+            let url = getLargestImageUrl($el);
+            if (!url) return;
+
+            // 过滤头像与图标：常见头像路径为 t51.2885-19，且尺寸很小
+            if (/\/t51\.2885-19\//.test(url) || /[?&]stp=[^&]*s150x150/.test(url)) return;
+
+            let best = parseSrcsetWidth($el.attr('srcset'));
+            let naturalW = $el[0].naturalWidth || 0;
+            let naturalH = $el[0].naturalHeight || 0;
+            let attrW = parseInt($el.attr('width'), 10) || 0;
+            let attrH = parseInt($el.attr('height'), 10) || 0;
+            let maxW = Math.max(best.width || 0, naturalW, attrW);
+            let maxH = Math.max(naturalH, attrH);
+
+            if (maxW && maxW < 150) return;
+            if (maxH && maxH < 150) return;
+            if (!maxW && !maxH && ($el.width() < 100 || $el.height() < 100)) return;
+
+            let key = mediaKey(url);
+            if (seen.has(key)) return;
+            seen.add(key);
+
+            items.push({
+                isVideo: false,
+                url: url,
+                preview: $el.attr('src') || url,
+                id: key
+            });
+        });
+
+        return items;
+    }
+
+    /* --- 4.2 页面内嵌 JSON 数据提取（补视频 / 未渲染轮播） --- */
+    function extractMediaFromPageScripts(shortcode) {
+        let scripts = document.querySelectorAll('script[type="application/json"]');
+        let found = null;
+
+        function walk(node, depth) {
+            if (found || !node || depth > 30) return;
+            if (Array.isArray(node)) {
+                for (let i = 0; i < node.length && !found; i++) walk(node[i], depth + 1);
+                return;
+            }
+            if (typeof node !== 'object') return;
+
+            let code = node.code || node.shortcode;
+            if (code === shortcode && (node.edge_sidecar_to_children || node.video_url || node.display_url || node.image_versions2 || node.carousel_media)) {
+                found = node;
+                return;
+            }
+
+            for (let k in node) {
+                if (!Object.prototype.hasOwnProperty.call(node, k)) continue;
+                let v = node[k];
+                if (!v || typeof v !== 'object') continue;
+                walk(v, depth + 1);
+                if (found) return;
+            }
+        }
+
+        for (let i = 0; i < scripts.length && !found; i++) {
+            let text = scripts[i].textContent;
+            if (!text || text.indexOf(shortcode) === -1) continue;
+            let json;
+            try { json = JSON.parse(text); } catch (e) { continue; }
+            walk(json, 0);
+        }
+
+        if (!found) return [];
+
+        let nodes = found.edge_sidecar_to_children
+            ? found.edge_sidecar_to_children.edges.map(e => e.node).filter(Boolean)
+            : (found.carousel_media || [found]);
+
+        let results = [];
+        let seen = new Set();
+
+        for (let node of nodes) {
+            let videoUrl = node.video_url || (node.video_versions && node.video_versions[0] && node.video_versions[0].url) || null;
+            let imageUrl = null;
+            if (node.display_url) {
+                imageUrl = node.display_url;
+            } else if (node.image_versions2 && node.image_versions2.candidates && node.image_versions2.candidates.length > 0) {
+                let sorted = node.image_versions2.candidates.slice().sort((a, b) => b.width - a.width);
+                imageUrl = sorted[0].url;
+            }
+
+            let isVideo = !!(node.is_video || node.media_type === 2 || videoUrl);
+            let url = isVideo ? (videoUrl || imageUrl) : imageUrl;
+            if (!url) continue;
+
+            let key = mediaKey(url);
+            if (seen.has(key)) continue;
+            seen.add(key);
+
+            results.push({
+                isVideo: isVideo && !!videoUrl,
+                url: url,
+                preview: imageUrl || videoUrl || url,
+                id: node.id || node.pk || key
+            });
+        }
+
+        return results;
+    }
+
+    /* --- 4.3 合并页面数据与 DOM 结果：页面数据补全清单，DOM 提供最高质量地址 --- */
+    function mergeMediaItems(domItems, pageItems) {
+        if (!pageItems || pageItems.length === 0) return domItems || [];
+        if (!domItems || domItems.length === 0) return pageItems;
+
+        let domByKey = new Map();
+        domItems.forEach(d => domByKey.set(d.id, d));
+
+        let domImages = domItems.filter(d => !d.isVideo);
+        let imgCursor = 0;
+        let usedDom = new Set();
+
+        let merged = pageItems.map(p => {
+            let matched = domByKey.get(p.id);
+            if (matched && matched.isVideo === p.isVideo) {
+                usedDom.add(matched.id);
+                return Object.assign({}, p, {
+                    url: matched.url,
+                    preview: matched.preview || p.preview || matched.url,
+                    isVideo: p.isVideo
+                });
+            }
+            // 路径不一致时按图片出现顺序对齐，仍使用 DOM 的最大分辨率地址
+            while (imgCursor < domImages.length && usedDom.has(domImages[imgCursor].id)) imgCursor++;
+            if (!p.isVideo && imgCursor < domImages.length) {
+                let d = domImages[imgCursor++];
+                usedDom.add(d.id);
+                return Object.assign({}, p, {
+                    url: d.url,
+                    preview: d.preview || p.preview || d.url,
+                    isVideo: false
+                });
+            }
+            return p;
+        });
+
+        // 页面数据清单里没有的 DOM 项（兜底保留）
+        domItems.forEach(d => {
+            if (!usedDom.has(d.id)) merged.push(d);
+        });
+
+        return merged;
+    }
+
     async function openBatchDownloadModal($post) {
         let shortcode = extractShortcode($post);
         if (!shortcode) {
@@ -237,9 +456,26 @@
         $('body').append($loading);
 
         try {
-            let itemsData = await fetchPostData(shortcode);
+            // 1) 优先直接读当前页面 DOM（srcset 最大分辨率，不发起网络请求）
+            let domItems = extractMediaFromDOM($post);
+
+            // 2) 读取页面内嵌 JSON，补全未渲染的轮播项 / 视频；DOM 结果优先用于最高质量图
+            let pageItems = extractMediaFromPageScripts(shortcode);
+            let itemsData = mergeMediaItems(domItems, pageItems);
+            let source = 'DOM+page-data';
+            if (!pageItems || pageItems.length === 0) source = 'DOM';
+            else if (!domItems || domItems.length === 0) source = 'page-data';
+
+            // 3) 最后才回退到网络 API
+            if (!itemsData || itemsData.length === 0) {
+                console.warn("[IG Helper] 页面数据中未找到媒体，回退到 API");
+                itemsData = await fetchPostData(shortcode);
+                source = 'api';
+            }
+
             $loading.remove();
-            
+            console.log(`[IG Helper] 媒体来源: ${source}, 共 ${itemsData ? itemsData.length : 0} 项`);
+
             if (!itemsData || itemsData.length === 0) throw new Error("No media data extracted.");
 
             let items = itemsData.map((node, idx) => {
@@ -493,12 +729,8 @@
                 }
             }
             if ($localMedia.is('img')) {
-                let src = $localMedia.attr('src');
-                if ($localMedia.attr('srcset')) {
-                    let sets = $localMedia.attr('srcset').split(',');
-                    src = sets[sets.length - 1].trim().split(' ')[0];
-                }
-                if (src && !src.includes('data:image')) {
+                let src = getLargestImageUrl($localMedia);
+                if (src) {
                     return { url: src, filename: `${username}_photo_${timestamp}_${activeIndex}.jpg`, isVideo: false };
                 }
             }
