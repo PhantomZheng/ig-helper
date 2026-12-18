@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.0.3-mobile-reconstruct] - 2026-12-18
+
+### Added
+- 页面优先的媒体提取 — 批量下载优先读取当前页面 DOM，不额外发起网络请求
+- 页面内嵌 JSON 提取 — 从 `script[type="application/json"]` 补全轮播中未渲染的子项和视频
+- DOM 与页面数据合并 — 页面数据补全资源清单，DOM 提供最高质量地址
+- 来源日志 — 控制台输出媒体来源（DOM / page-data / API）和资源数量，便于排查
+
+### Fixed
+- 批量下载被 Instagram 拦截 — 减少对内部 API 的依赖，4 路 API 仅作为最后的回退
+- 图片下载质量不足 — 解析 `srcset` 宽度描述符，默认选择最大宽度对应的最高质量地址（单张与批量下载均生效）
+- 过滤头像、小图标等非帖子媒体，并按 URL 去重
+
+### Changed
+- 版本号升级至 `1.0.3-mobile-reconstruct`
+
 ## [1.0.2-mobile-reconstruct] - 2026-02-27
 
 ### Added
